@@ -22,5 +22,8 @@ jobs:
             set -e
             cd /opt/odoo18/custom/auto_odoo_update
             git pull --ff-only
+            git submodule sync --recursive
+            git submodule update --init --recursive
             git log -1 --oneline
+            git submodule status --recursive
             echo "Repository successfully updated!"
