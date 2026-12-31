@@ -1,0 +1,13 @@
+# Copy to /etc/auto_odoo_update.conf on the deployment server and edit the values.
+# Required ownership: root. Required mode: 0600, or 0640 with a restricted group
+# that lets the SSH deployment account read the file.
+# Use literal KEY=value entries. Quote values containing spaces or # characters.
+# Shell commands, variable expansion, and `export` statements are not supported.
+
+ODOO_REPO_PATH=/opt/odoo18/custom/auto_odoo_update
+ODOO_PYTHON=/opt/odoo18/venv/bin/python3
+ODOO_BIN=/opt/odoo18/odoo/odoo-bin
+ODOO_CONFIG=/etc/odoo18.conf
+ODOO_DATABASE=CHANGE_ME_DATABASE
+ODOO_SERVICE=odoo18.service
+ODOO_USER=odoo

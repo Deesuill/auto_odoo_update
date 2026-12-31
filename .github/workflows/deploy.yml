@@ -6,24 +6,133 @@ on:
       - 18.0
   workflow_dispatch:
 
+concurrency:
+  group: odoo-18-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
-      - name: Connect to Odoo server
+      - name: Pull changes and upgrade changed Odoo modules
         uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           fingerprint: ${{ secrets.SSH_FINGERPRINT }}
+          command_timeout: 30m
           script: |
-            set -e
-            cd /opt/odoo18/custom/auto_odoo_update
-            git pull --ff-only
+            bash -se <<'DEPLOY'
+            set +xv
+            set -euo pipefail
+
+            # Parse server-only settings as data, never as executable shell code.
+            config_values=$(python3 - <<'CONFIG'
+            import os
+            import re
+            import shlex
+            import stat
+            import sys
+
+            path = "/etc/auto_odoo_update.conf"
+            required = ("ODOO_REPO_PATH", "ODOO_PYTHON", "ODOO_BIN", "ODOO_CONFIG", "ODOO_DATABASE", "ODOO_SERVICE", "ODOO_USER")
+            values = {}
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, encoding="utf-8") as config:
+                    metadata = os.fstat(config.fileno())
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) not in (0o600, 0o640):
+                        raise ValueError("Configuration must be a root-owned regular file with mode 0600 or 0640.")
+                    for number, line in enumerate(config, 1):
+                        if not line.strip() or line.lstrip().startswith("#"):
+                            continue
+                        key, separator, raw_value = line.partition("=")
+                        key = key.strip()
+                        if not separator or key not in required or key in values:
+                            raise ValueError(f"Unknown, duplicate, or malformed setting on line {number}.")
+                        try:
+                            tokens = shlex.split(raw_value, comments=True)
+                        except ValueError:
+                            raise ValueError(f"Invalid quoting on line {number}.") from None
+                        if len(tokens) != 1 or not tokens[0] or any(ord(char) < 32 or ord(char) == 127 for char in tokens[0]):
+                            raise ValueError(f"Expected one nonempty, single-line value on line {number}.")
+                        values[key] = tokens[0]
+                missing = [key for key in required if key not in values]
+                if missing:
+                    raise ValueError("Missing settings: " + ", ".join(missing))
+                for key in ("ODOO_REPO_PATH", "ODOO_PYTHON", "ODOO_BIN", "ODOO_CONFIG"):
+                    if not os.path.isabs(values[key]):
+                        raise ValueError(f"{key} must be an absolute path.")
+                for key in ("ODOO_SERVICE", "ODOO_USER"):
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.@:$-]*", values[key]):
+                        raise ValueError(f"Invalid {key} format.")
+            except (OSError, UnicodeError):
+                sys.exit(f"Cannot read {path}: check that it exists, is not a symlink, and is readable by the SSH account.")
+            except ValueError as error:
+                sys.exit(f"Invalid {path}: {error}")
+
+            for key in required:
+                print(f"{key}={values[key]}")
+            CONFIG
+            )
+            while IFS= read -r config_line; do
+              setting=${config_line%%=*}
+              value=${config_line#*=}
+              export "$setting=$value"
+            done <<< "$config_values"
+            unset config_values config_line setting value
+
+            cd "$ODOO_REPO_PATH"
+            exec 9>"$(git rev-parse --git-path odoo-deploy.lock)"
+            flock -n 9 || { echo "Another deployment is running." >&2; exit 1; }
+            [[ "$(git branch --show-current)" == "18.0" ]] || { echo "Server checkout must be on branch 18.0." >&2; exit 1; }
+            git diff --quiet HEAD --ignore-submodules=all
+            git submodule foreach --recursive 'git diff --quiet HEAD'
+
+            # Preserve the starting point even if the pull or upgrade fails.
+            deploy_ref=refs/deployments/odoo
+            if ! git show-ref --verify --quiet "$deploy_ref"; then
+              git update-ref "$deploy_ref" HEAD
+            fi
+            before=$(git rev-parse "$deploy_ref")
+            git pull --ff-only origin 18.0
             git submodule sync --recursive
             git submodule update --init --recursive
-            git log -1 --oneline
-            git submodule status --recursive
-            echo "Repository successfully updated!"
+            after=$(git rev-parse HEAD)
+            modules=$(python3 scripts/changed_modules.py "$before" "$after")
+
+            if [[ -z "$modules" ]]; then
+              git update-ref "$deploy_ref" "$after"
+              echo "Repository updated; no Odoo module changes to upgrade."
+              exit 0
+            fi
+
+            odoo_command=("$ODOO_PYTHON" "$ODOO_BIN" -c "$ODOO_CONFIG" -d "$ODOO_DATABASE" -u "$modules" --stop-after-init --no-http --workers=0 --max-cron-threads=0)
+            if [[ "$(id -un)" != "$ODOO_USER" ]]; then
+              [[ "$(id -u)" == 0 ]] || { echo "SSH must run as $ODOO_USER or root to run Odoo as $ODOO_USER." >&2; exit 1; }
+              odoo_command=(runuser -u "$ODOO_USER" -- "${odoo_command[@]}")
+            fi
+
+            # Restore the service if the upgrade fails; retain the old deployment ref.
+            restore_service() {
+              result=$?
+              trap - EXIT
+              if ! systemctl start "$ODOO_SERVICE"; then
+                result=1
+              fi
+              exit "$result"
+            }
+            systemctl is-active --quiet "$ODOO_SERVICE"
+            trap restore_service EXIT
+            systemctl stop "$ODOO_SERVICE"
+            echo "Upgrading Odoo modules: $modules"
+            "${odoo_command[@]}"
+            systemctl start "$ODOO_SERVICE"
+            systemctl is-active --quiet "$ODOO_SERVICE"
+            git update-ref "$deploy_ref" "$after"
+            trap - EXIT
+            echo "Deployment successful: $after ($modules)"
+            DEPLOY

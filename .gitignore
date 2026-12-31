@@ -1,0 +1,3 @@
+# Keep completed deployment configurations and local overrides out of Git.
+auto_odoo_update.conf
+auto_odoo_update.conf.local
